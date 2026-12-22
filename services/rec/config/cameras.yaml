@@ -19,6 +19,9 @@ spec:
         - name: Recording
           type: string
           jsonPath: .status.phase
+        - name: Backup
+          type: string
+          jsonPath: .status.backupPhase
         - name: LastSegment
           type: date
           jsonPath: .status.lastSegment
@@ -57,10 +60,19 @@ spec:
                       default: true
                     replicas:
                       type: integer
-                      enum: [1]
+                      enum: [1, 2]
+                      default: 1
             status:
               type: object
               properties:
+                backupPhase:
+                  type: string
+                backupObservedGeneration:
+                  type: integer
+                  format: int64
+                backupLastSegment:
+                  type: string
+                  format: date-time
                 phase:
                   type: string
                 observedGeneration:

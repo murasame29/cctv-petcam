@@ -25,7 +25,7 @@ jobs:
           cmp services/rec/config/cameras.yaml charts/cctv-petcam/crds/cameras.yaml
           helm lint charts/cctv-petcam
           helm template test charts/cctv-petcam --include-crds \
-            --set api.enabled=true,api.cameraUID=test,api.relayURL=http://relay:8889 >/dev/null
+            --set backup.enabled=true,api.enabled=true,api.cameraUID=test,api.relayURL=http://relay:8889 >/dev/null
           helm package charts/cctv-petcam
   recording:
     runs-on: ubuntu-24.04

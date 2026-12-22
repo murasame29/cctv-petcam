@@ -32,6 +32,7 @@ type controller struct {
 	namespace, root string
 	workers         map[string]*worker
 	reserve         uint64
+	backup          bool
 }
 
 func main() {
@@ -56,8 +57,13 @@ func main() {
 	if namespace == "" || !filepath.IsAbs(root) || os.Getenv("NATS_URL") == "" {
 		log.Fatal("set POD_NAMESPACE, absolute RECORDING_DIR and NATS_URL")
 	}
+	backup := os.Getenv("RECORDER_ROLE") == "backup"
+	lease := "rec.petcam.murasame29.io"
+	if backup {
+		lease = "backup." + lease
+	}
 	cfg := ctrl.GetConfigOrDie()
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{LeaderElection: true, LeaderElectionNamespace: namespace, LeaderElectionID: "rec.petcam.murasame29.io"})
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{LeaderElection: true, LeaderElectionNamespace: namespace, LeaderElectionID: lease})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -69,7 +75,7 @@ func main() {
 	if err != nil && os.Getenv("RESERVE_MIB") != "" {
 		log.Fatal("invalid RESERVE_MIB")
 	}
-	c := &controller{Client: api, namespace: namespace, root: root, workers: make(map[string]*worker), reserve: reserve << 20}
+	c := &controller{backup: backup, Client: api, namespace: namespace, root: root, workers: make(map[string]*worker), reserve: reserve << 20}
 	if err = mgr.Add(manager.RunnableFunc(c.run)); err != nil {
 		log.Fatal(err)
 	}
@@ -131,7 +137,8 @@ func (c *controller) sync(ctx context.Context) error {
 	for i := range list.Items {
 		cam := &list.Items[i]
 		enabled, set, _ := unstructured.NestedBool(cam.Object, "spec", "recording", "enabled")
-		if !set || enabled {
+		replicas, _, _ := unstructured.NestedInt64(cam.Object, "spec", "recording", "replicas")
+		if (!set || enabled) && (!c.backup || replicas == 2) {
 			active[string(cam.GetUID())] = true
 		}
 	}
@@ -150,14 +157,25 @@ func (c *controller) sync(ctx context.Context) error {
 		} else if active[uid] {
 			phase = c.reconcile(ctx, cam, uid)
 		}
-		status := map[string]any{"phase": phase, "observedGeneration": cam.GetGeneration()}
+		// Merge only this recorder's fields. The two leaders reconcile independently.
+		previous := cam.DeepCopy()
+		status, _, _ := unstructured.NestedMap(cam.Object, "status")
+		if status == nil {
+			status = map[string]any{}
+		}
+		phaseKey, lastKey, generationKey := "phase", "lastSegment", "observedGeneration"
+		if c.backup {
+			phaseKey, lastKey, generationKey = "backupPhase", "backupLastSegment", "backupObservedGeneration"
+		}
+		status[phaseKey] = phase
+		status[generationKey] = cam.GetGeneration()
+		delete(status, lastKey)
 		if w := c.workers[uid]; w != nil && !w.last.IsZero() {
-			status["lastSegment"] = w.last.UTC().Format(time.RFC3339)
+			status[lastKey] = w.last.UTC().Format(time.RFC3339)
 		}
 		if reflect.DeepEqual(cam.Object["status"], status) {
 			continue
 		}
-		previous := cam.DeepCopy()
 		cam.Object["status"] = status
 		if err := c.Status().Patch(ctx, cam, client.MergeFrom(previous)); err != nil {
 			log.Printf("status %s: %v", cam.GetName(), err)
@@ -186,7 +204,7 @@ func (c *controller) reconcile(ctx context.Context, cam *unstructured.Unstructur
 		if w != nil {
 			w.stop()
 		}
-		w = &worker{source: src, dir: filepath.Join(c.root, uid)}
+		w = &worker{backup: c.backup, source: src, dir: filepath.Join(c.root, uid)}
 		c.workers[uid] = w
 	}
 	return w.tick(ctx)

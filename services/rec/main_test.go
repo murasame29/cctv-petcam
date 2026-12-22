@@ -81,6 +81,10 @@ func TestCameraRecording(t *testing.T) {
 	sourceSpec["url"] = addr
 	cam := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"source": sourceSpec}}}
 	cam.SetGroupVersionKind(cameraKind)
+	dual := addr == "rtsp://127.0.0.1:18555/cage"
+	if dual {
+		unstructured.SetNestedField(cam.Object, int64(2), "spec", "recording", "replicas")
+	}
 	cam.SetName("cage")
 	cam.SetNamespace("default")
 	if err := api.Create(ctx, cam); err != nil {
@@ -99,6 +103,12 @@ func TestCameraRecording(t *testing.T) {
 		t.Fatal("storage reserve ignored")
 	}
 	c.reserve = 1
+	backup := &controller{Client: api, namespace: "default", root: t.TempDir(), workers: map[string]*worker{}, backup: true}
+	defer func() {
+		for _, w := range backup.workers {
+			w.stop()
+		}
+	}()
 	defer func() {
 		for _, w := range c.workers {
 			w.stop()
@@ -110,6 +120,9 @@ func TestCameraRecording(t *testing.T) {
 			t.Fatal("recording timeout")
 		case <-time.After(time.Second):
 		}
+		if err := backup.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
 		if err := c.sync(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -118,7 +131,8 @@ func TestCameraRecording(t *testing.T) {
 		}
 		phase, _, _ := unstructured.NestedString(cam.Object, "status", "phase")
 		files, _ := filepath.Glob(filepath.Join(c.root, "*", "session-*", "*.ts"))
-		if phase == "Recording" && len(files) >= 2 {
+		backupPhase, _, _ := unstructured.NestedString(cam.Object, "status", "backupPhase")
+		if phase == "Recording" && len(files) >= 2 && (!dual || backupPhase == "Recording") {
 			break
 		}
 	}
@@ -146,6 +160,24 @@ func TestCameraRecording(t *testing.T) {
 	}
 	defer js.DeleteStream(readyStream)
 	defer js.DeleteStream(indexedStream)
+	if dual {
+		b := backup.workers[string(cam.GetUID())]
+		if !strings.HasPrefix(filepath.Base(filepath.Dir(b.playlist)), "session-b-") {
+			t.Fatal("backup key collision")
+		}
+		previous := cam.DeepCopy()
+		unstructured.SetNestedField(cam.Object, int64(1), "spec", "recording", "replicas")
+		if err = api.Patch(ctx, cam, client.MergeFrom(previous)); err != nil {
+			t.Fatal(err)
+		}
+		if err = backup.sync(ctx); err != nil || len(backup.workers) > 0 {
+			t.Fatal("backup still running", err)
+		}
+		verifyTimeline(t, b.playlist)
+		if err = c.sync(ctx); err != nil || c.workers[string(cam.GetUID())] != w {
+			t.Fatal("primary interrupted", err)
+		}
+	}
 	if err = api.Delete(ctx, cam); err != nil {
 		t.Fatal(err)
 	}

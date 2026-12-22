@@ -14,3 +14,20 @@ spec:
     requests:
       storage: {{ .Values.storage.size }}
 {{- end }}
+{{- if and .Values.backup.enabled (not .Values.backup.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "petcam.name" . }}-b
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteMany]
+  {{- with .Values.backup.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.backup.size }}
+{{- end }}
