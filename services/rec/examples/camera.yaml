@@ -1,0 +1,13 @@
+apiVersion: petcam.murasame29.io/v1alpha1
+kind: Camera
+metadata:
+  name: cage
+spec:
+  source:
+    url: rtsp://192.0.2.10:554/trackID=1
+    transport: tcp
+    credentialsSecretRef:
+      name: camera-cage
+  recording:
+    enabled: true
+    replicas: 1

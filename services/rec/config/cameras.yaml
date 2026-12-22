@@ -1,0 +1,71 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: cameras.petcam.murasame29.io
+spec:
+  group: petcam.murasame29.io
+  scope: Namespaced
+  names:
+    kind: Camera
+    plural: cameras
+    singular: camera
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Recording
+          type: string
+          jsonPath: .status.phase
+        - name: LastSegment
+          type: date
+          jsonPath: .status.lastSegment
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [source]
+              properties:
+                source:
+                  type: object
+                  required: [url]
+                  properties:
+                    url:
+                      type: string
+                      pattern: '^rtsp://[^/@[:space:]]+(/[^[:space:]]*)?$'
+                    transport:
+                      type: string
+                      enum: [tcp, udp]
+                      default: tcp
+                    credentialsSecretRef:
+                      type: object
+                      required: [name]
+                      properties:
+                        name:
+                          type: string
+                          pattern: '^camera-[a-z0-9-]+$'
+                recording:
+                  type: object
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                    replicas:
+                      type: integer
+                      enum: [1]
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                observedGeneration:
+                  type: integer
+                  format: int64
+                lastSegment:
+                  type: string
+                  format: date-time

@@ -1,0 +1,82 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rec
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rec
+rules:
+  - apiGroups: [petcam.murasame29.io]
+    resources: [cameras]
+    verbs: [list, get]
+  - apiGroups: [petcam.murasame29.io]
+    resources: [cameras/status]
+    verbs: [patch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [camera-cage]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rec
+subjects:
+  - kind: ServiceAccount
+    name: rec
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rec
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rec
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rec
+  template:
+    metadata:
+      labels:
+        app: rec
+    spec:
+      serviceAccountName: rec
+      securityContext:
+        fsGroup: 10001
+        runAsNonRoot: true
+      containers:
+        - name: rec
+          image: petcam-rec:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: RECORDING_DIR
+              value: /recordings
+            - name: NATS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rec-nats
+                  key: url
+          volumeMounts:
+            - name: recordings
+              mountPath: /recordings
+      volumes:
+        - name: recordings
+          persistentVolumeClaim:
+            claimName: rec-staging
