@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+// The camera can omit the first keyframe timestamp. FFmpeg supplies DTS=0
+// while the next packet also starts at zero. Place only that untimed packet
+// one frame before the origin, keeping the camera clock on all other packets.
+const repairFirstTimestamp = `setts=pts=if(eq(N\,0)*eq(PTS\,NOPTS)\,-DURATION\,PTS):dts=if(eq(N\,0)*eq(PTS\,NOPTS)\,-DURATION\,DTS)`
+
 type worker struct {
 	source               source
 	dir, playlist        string
@@ -73,7 +78,7 @@ func (w *worker) tick(ctx context.Context) string {
 	w.playlist = filepath.Join(session, "index.m3u8")
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-loglevel", "error",
 		"-rtsp_transport", w.source.transport, "-timeout", "10000000", "-i", w.source.address,
-		"-map", "0:v:0", "-c:v", "copy", "-f", "hls", "-hls_time", "10", "-hls_list_size", "0",
+		"-map", "0:v:0", "-c:v", "copy", "-bsf:v", repairFirstTimestamp, "-f", "hls", "-hls_time", "10", "-hls_list_size", "0",
 		"-hls_flags", "temp_file+program_date_time", "-hls_segment_filename", filepath.Join(session, "%09d.ts"), w.playlist)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }

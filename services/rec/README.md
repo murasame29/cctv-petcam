@@ -33,3 +33,13 @@ docker stop petcam-test-rtsp petcam-test-nats
 ```
 
 統合テストはenvtestのAPIサーバーにCameraを登録し、合成映像のHLS出力、Camera削除による停止、JetStream保存先の復旧後の再送を検証する。
+
+### 実機での確認
+
+上記のenvtestとローカルJetStreamを使用し、PETCAM_RTSP_URL（認証情報を含まないRTSP URL）、PETCAM_USERNAME、PETCAM_PASSWORDを環境変数として設定して統合テストを実行する。実機モードはMediaMTXの代わりに指定カメラから取得し、テスト用Kubernetes Secretを介して接続する。検証後は環境変数を解除する。録画先にはテスト用の一時ディレクトリを使う。
+
+実機では先頭キーフレームの時刻が欠けることがある。FFmpegのsettsで先頭のPTSが欠けた場合に限りPTS/DTSを原点の1フレーム前に置く。録画後はパケットごとの時刻とDTSの単調増加を検査し、90 kHzの時刻精度でデコードを確認する。
+
+### 録画区間の時刻
+
+イベントの start_at と end_at は、HLSの PROGRAM-DATE-TIME と EXTINF から得たUTCの半開区間 [start_at, end_at) を表す。基準は録画ホストの時計で、completed_at はファイルの最終更新時刻。プレイリスト更新待ちのため、対応する区間が見つからない場合は最大15秒を目安に発行を保留する。異常終了などで時刻が取得できない場合は区間を省略して発行し、後続での照合対象とする。

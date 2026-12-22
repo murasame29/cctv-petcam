@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	core "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,14 +44,29 @@ func TestCameraRecording(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const addr = "rtsp://127.0.0.1:18554/cage"
-	input := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "30", "-f", "rtsp", "-rtsp_transport", "tcp", addr)
-	input.Stderr = os.Stderr
-	if err := input.Start(); err != nil {
-		t.Fatal(err)
+	addr := os.Getenv("PETCAM_RTSP_URL")
+	sourceSpec := map[string]any{}
+	if addr == "" {
+		addr = "rtsp://127.0.0.1:18554/cage"
+		input := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "30", "-f", "rtsp", "-rtsp_transport", "tcp", addr)
+		input.Stderr = os.Stderr
+		if err := input.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { input.Process.Kill(); input.Wait() }()
+	} else {
+		username, password := os.Getenv("PETCAM_USERNAME"), os.Getenv("PETCAM_PASSWORD")
+		if username == "" || password == "" {
+			t.Fatal("set PETCAM_USERNAME and PETCAM_PASSWORD")
+		}
+		secret := &core.Secret{ObjectMeta: metav1.ObjectMeta{Name: "camera-test", Namespace: "default"}, StringData: map[string]string{"username": username, "password": password}}
+		if err := api.Create(ctx, secret); err != nil {
+			t.Fatal(err)
+		}
+		sourceSpec["credentialsSecretRef"] = map[string]any{"name": secret.Name}
 	}
-	defer func() { input.Process.Kill(); input.Wait() }()
-	cam := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"source": map[string]any{"url": addr}}}}
+	sourceSpec["url"] = addr
+	cam := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"source": sourceSpec}}}
 	cam.SetGroupVersionKind(cameraKind)
 	cam.SetName("cage")
 	cam.SetNamespace("default")
@@ -73,7 +92,8 @@ func TestCameraRecording(t *testing.T) {
 			t.Fatal(err)
 		}
 		phase, _, _ := unstructured.NestedString(cam.Object, "status", "phase")
-		if phase == "Recording" {
+		files, _ := filepath.Glob(filepath.Join(c.root, "*", "session-*", "*.ts"))
+		if phase == "Recording" && len(files) >= 2 {
 			break
 		}
 	}
@@ -83,7 +103,7 @@ func TestCameraRecording(t *testing.T) {
 		t.Fatal("missing segment")
 	}
 	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,r_frame_rate", "-of", "csv=p=0", w.playlist).CombinedOutput()
-	if err != nil || !bytes.Contains(out, []byte("h264,1920,1080,30/1")) {
+	if err != nil || !bytes.Contains(out, []byte("h264,1920,1080,")) {
 		t.Fatalf("probe: %s", out)
 	}
 	t.Logf("HLS: %s", out)
@@ -104,6 +124,7 @@ func TestCameraRecording(t *testing.T) {
 	if len(c.workers) != 0 {
 		t.Fatal("camera still recording")
 	}
+	verifyTimeline(t, w.playlist)
 	for range 2 {
 		if err = flush(ctx, c.root, js); err != nil {
 			t.Fatal(err)
@@ -114,6 +135,20 @@ func TestCameraRecording(t *testing.T) {
 		t.Fatal(err)
 	}
 	files, _ = filepath.Glob(filepath.Join(filepath.Dir(w.playlist), "*.ts"))
+	t.Logf("%d segments, %d events", len(files), info.State.Msgs)
+	for seq := info.State.FirstSeq; seq <= info.State.LastSeq; seq++ {
+		msg, err := js.GetMsg("PETCAM_TEST", seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event segmentEvent
+		if err = json.Unmarshal(msg.Data, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Start == nil || event.End == nil || !event.End.After(*event.Start) || event.CameraUID != string(cam.GetUID()) {
+			t.Fatal("missing segment metadata")
+		}
+	}
 	if int(info.State.Msgs) != len(files) {
 		t.Fatalf("%d events for %d files", info.State.Msgs, len(files))
 	}
@@ -135,5 +170,48 @@ func TestRetryBackoff(t *testing.T) {
 		if w.failed() != "Retrying" || w.delay != delay*time.Second {
 			t.Fatal(w.delay)
 		}
+	}
+}
+
+func verifyTimeline(t *testing.T, playlist string) {
+	t.Helper()
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=dts,pts", "-of", "json", playlist).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probe struct{ Packets []struct{ DTS, PTS *int64 } }
+	if err = json.Unmarshal(out, &probe); err != nil {
+		t.Fatal(err)
+	}
+	if len(probe.Packets) == 0 {
+		t.Fatal("empty recording")
+	}
+	for i, p := range probe.Packets {
+		if p.DTS == nil || p.PTS == nil || (i > 0 && *p.DTS <= *probe.Packets[i-1].DTS) {
+			t.Fatalf("bad timestamp at packet %d", i)
+		}
+	}
+	t.Logf("%d packets with increasing DTS", len(probe.Packets))
+	// Keep the MPEG-TS clock when checking decoded frames so sub-frame
+	// differences are not rounded to the same nominal 30 fps tick.
+	out, err = exec.Command("ffmpeg", "-v", "warning", "-xerror", "-i", playlist, "-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-f", "null", "-").CombinedOutput()
+	if err != nil || len(out) > 0 {
+		t.Fatalf("decode: %v %s", err, out)
+	}
+}
+
+func TestTimeline(t *testing.T) {
+	timeline := readTimeline(strings.NewReader(`#EXTM3U
+#EXTINF:10.125000,
+#EXT-X-PROGRAM-DATE-TIME:2026-12-23T05:57:11.185+0900
+000.ts
+#EXTINF:10.000000,
+001.ts
+#EXTINF:1.25,
+#EXT-X-PROGRAM-DATE-TIME:2026-12-23T06:00:00+09:00
+002.ts
+`))
+	if len(timeline) != 2 || timeline["000.ts"].End.Format(time.RFC3339Nano) != "2026-12-22T20:57:21.31Z" || timeline["002.ts"].End.Nanosecond() != 250000000 {
+		t.Fatal(timeline)
 	}
 }

@@ -14,11 +14,13 @@ import (
 const subject = "cctv.recording.segment.ready.v1"
 
 type segmentEvent struct {
-	ID         string    `json:"id"`
-	CameraUID  string    `json:"camera_uid"`
-	StorageKey string    `json:"storage_key"`
-	Completed  time.Time `json:"completed_at"`
-	Size       int64     `json:"size"`
+	Start      *time.Time `json:"start_at,omitempty"`
+	End        *time.Time `json:"end_at,omitempty"`
+	ID         string     `json:"id"`
+	CameraUID  string     `json:"camera_uid"`
+	StorageKey string     `json:"storage_key"`
+	Completed  time.Time  `json:"completed_at"`
+	Size       int64      `json:"size"`
 }
 
 func publish(ctx context.Context, root, address string) {
@@ -61,6 +63,8 @@ func flush(ctx context.Context, root string, js nats.JetStreamContext) error {
 	if err != nil {
 		return err
 	}
+	var session string
+	var timeline map[string]interval
 	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -78,7 +82,18 @@ func flush(ctx context.Context, root string, js nats.JetStreamContext) error {
 			return err
 		}
 		uid := filepath.Base(filepath.Dir(filepath.Dir(path)))
-		event := segmentEvent{key, uid, key, info.ModTime().UTC(), info.Size()}
+		if dir := filepath.Dir(path); session != dir {
+			session = dir
+			timeline = sessionTimeline(dir)
+		}
+		event := segmentEvent{ID: key, CameraUID: uid, StorageKey: key, Completed: info.ModTime().UTC(), Size: info.Size()}
+		if span, ok := timeline[filepath.Base(path)]; ok {
+			event.Start = &span.Start
+			event.End = &span.End
+		} else if time.Since(info.ModTime()) < 15*time.Second {
+			// The segment rename precedes publication of the updated playlist.
+			continue
+		}
 		payload, err := json.Marshal(event)
 		if err != nil {
 			return err
