@@ -5,6 +5,7 @@
 - [要件定義書](design/requirements.md)
 - [基本設計書](design/basic-design.md)
 - [ADR-0001 リポジトリとサービス構成](decision/0001-repository-layout.md)
+- [ADR-0002 実装言語の選定](decision/0002-implementation-languages.md)
 
 ## 管理方針
 
