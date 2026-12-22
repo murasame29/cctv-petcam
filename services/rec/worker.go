@@ -15,6 +15,7 @@ import (
 const repairFirstTimestamp = `setts=pts=if(eq(N\,0)*eq(PTS\,NOPTS)\,-DURATION\,PTS):dts=if(eq(N\,0)*eq(PTS\,NOPTS)\,-DURATION\,DTS)`
 
 type worker struct {
+	backup               bool
 	source               source
 	dir, playlist        string
 	cmd                  *exec.Cmd
@@ -71,7 +72,11 @@ func (w *worker) tick(ctx context.Context) string {
 	if err := os.MkdirAll(w.dir, 0750); err != nil {
 		return w.failed()
 	}
-	session, err := os.MkdirTemp(w.dir, "session-")
+	prefix := "session-"
+	if w.backup {
+		prefix = "session-b-"
+	}
+	session, err := os.MkdirTemp(w.dir, prefix)
 	if err != nil {
 		return w.failed()
 	}

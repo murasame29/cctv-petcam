@@ -1,20 +1,39 @@
 {{- $name := include "petcam.name" . -}}
 {{- $tag := default .Chart.AppVersion .Values.image.tag -}}
 {{- $rec := printf "%s/cctv-petcam-rec:%s" .Values.image.registry $tag }}
+{{- $primary := default $name .Values.storage.existingClaim }}
+{{- $secondary := default (printf "%s-b" $name) .Values.backup.existingClaim }}
+{{- if and .Values.backup.enabled (eq $primary $secondary) }}
+{{- fail "primary and backup require separate claims" }}
+{{- end }}
+{{- range $i := until (ternary 2 1 .Values.backup.enabled) }}
+{{- $backup := eq $i 1 }}
+{{- with $ }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $name }}
-  labels: {{- include "petcam.labels" . | nindent 4 }}
+  name: {{ $name }}{{ if $backup }}-b{{ end }}
+  labels: {{- include "petcam.recorderLabels" (list . $backup) | nindent 4 }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
   selector:
-    matchLabels: {{- include "petcam.labels" . | nindent 6 }}
+    matchLabels: {{- include "petcam.recorderLabels" (list . $backup) | nindent 6 }}
   template:
     metadata:
-      labels: {{- include "petcam.labels" . | nindent 8 }}
+      labels: {{- include "petcam.recorderLabels" (list . $backup) | nindent 8 }}
+        petcam.murasame29.io/pair: {{ .Release.Name }}
     spec:
+      {{- if .Values.backup.enabled }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  petcam.murasame29.io/pair: {{ .Release.Name }}
+      {{- end }}
       nodeSelector:
         kubernetes.io/arch: amd64
         kubernetes.io/os: linux
@@ -37,6 +56,8 @@ spec:
           resources: {{- toYaml .Values.resources.recorder | nindent 12 }}
           env:
             {{- include "petcam.bus" . | nindent 12 }}
+            - name: RECORDER_ROLE
+              value: {{ ternary "backup" "primary" $backup }}
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef: {fieldPath: metadata.namespace}
@@ -47,7 +68,7 @@ spec:
           volumeMounts:
             - {name: recordings, mountPath: /recordings}
             - {name: kube-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
-        {{- if .Values.index.enabled }}
+        {{- if and (not $backup) .Values.index.enabled }}
         - name: index
           image: {{ $rec }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -58,7 +79,7 @@ spec:
             {{- include "petcam.bus" . | nindent 12 }}
             {{- include "petcam.database" . | nindent 12 }}
         {{- end }}
-        {{- if .Values.api.enabled }}
+        {{- if and (not $backup) .Values.api.enabled }}
         - name: api
           image: {{ .Values.image.registry }}/cctv-petcam-api:{{ $tag }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -76,11 +97,20 @@ spec:
               value: {{ required "api.relayURL required" .Values.api.relayURL | quote }}
           volumeMounts:
             - {name: recordings, mountPath: /recordings, readOnly: true}
+          {{- if .Values.backup.enabled }}
+            - {name: secondary, mountPath: /backup, readOnly: true}
+          {{- end }}
         {{- end }}
       volumes:
+        {{- if and (not $backup) .Values.api.enabled .Values.backup.enabled }}
+        - name: secondary
+          persistentVolumeClaim:
+            claimName: {{ $secondary }}
+            readOnly: true
+        {{- end }}
         - name: recordings
           persistentVolumeClaim:
-            claimName: {{ default $name .Values.storage.existingClaim }}
+            claimName: {{ ternary $secondary $primary $backup }}
         - name: kube-api
           projected:
             sources:
@@ -93,3 +123,5 @@ spec:
                   items:
                     - path: namespace
                       fieldRef: {fieldPath: metadata.namespace}
+{{- end }}
+{{- end }}

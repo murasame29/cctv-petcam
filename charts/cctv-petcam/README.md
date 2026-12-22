@@ -1,6 +1,6 @@
 # cctv-petcam
 
-Linux amd64向け。1名前空間につき1リリースを使用する。録画と閲覧には同一PodのRWOボリュームを利用する。録画は1カメラにつき1系統、最大10台。APIは1台を指定して有効化できる。
+Linux amd64向け。1名前空間につき1リリースを使用する。録画と閲覧には同一PodのRWOボリュームを利用する。録画は1カメラにつき既定1系統、最大10台。APIは1台を指定して有効化できる。
 
 ## 導入
 
@@ -36,3 +36,9 @@ helm template cctv charts/cctv-petcam --include-crds -n petcam
 docker buildx build --platform linux/amd64 --load -t petcam-rec:k8s services/rec
 docker buildx build --platform linux/amd64 --load -t petcam-api:k8s -f Dockerfile.api .
 ```
+
+## 二重録画（オプトイン）
+
+CRDを更新し、Helmの backup.enabled=true で別ノードの予備Workerを起動する。主系と別のReadWriteMany対応PVCを用意する。backup.existingClaim で既存PVCを指定できる。次に対象Cameraの spec.recording.replicas を2に設定する。予備Workerは専用のLeaseで動き、対象カメラだけに追加のRTSP接続を行う。kubectl get cameras で両系の状態と更新日時を確認する。
+
+予備映像は session-b- で識別する。APIが予備PVCを読み取り専用でマウントし、主系で覆えない部分を含む録画を検索対象にする。両系の境界がずれた場合は再生区間に重複が生じうる。録画ファイルは両方のPVCに残るため、それぞれに全期間分の容量が必要。replicasを1に戻すと予備録画だけが停止する。予備PVCの閲覧にはbackup.enabledを維持する。

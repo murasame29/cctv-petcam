@@ -26,3 +26,8 @@ allowPrivilegeEscalation: false
 capabilities: {drop: ["ALL"]}
 readOnlyRootFilesystem: true
 {{- end -}}
+{{- define "petcam.recorderLabels" -}}
+{{- $root := first . -}}
+app.kubernetes.io/name: {{ $root.Chart.Name }}
+app.kubernetes.io/instance: {{ $root.Release.Name }}{{ if last . }}-b{{ end }}
+{{- end -}}
