@@ -24,7 +24,12 @@ flowchart LR
   B -. フェイルオーバー .-> MEDIA
   A --> AI[AI推論 Worker]
   B -. フェイルオーバー .-> AI
-  AI --> E[イベント管理]
+  AI --> BUS[NATS JetStream]
+  A -. セグメント確定 .-> BUS
+  B -. セグメント確定 .-> BUS
+  BUS --> M
+  BUS --> LC
+  BUS --> E[イベント管理]
   E --> DB
   S --> LC[ライフサイクル Worker]
   LC --> S
@@ -46,12 +51,38 @@ flowchart LR
 | Event Service | 出現・領域イベントの状態管理、索引化。将来の通知連携点 |
 | Backend API | Go、カメラ・録画・イベントの問い合わせ、HLSプレイリスト生成、認可 |
 | Web UI | React/TypeScript、ライブ一覧・録画タイムライン・イベント一覧 |
+| NATS JetStream | 非同期の処理依頼・完了イベント、永続化と再配信 |
 | PostgreSQL | 録画・イベント・処理ジョブの永続メタデータ |
 | Observability | Prometheus、OpenTelemetry、構造化ログ |
 
 サービス分割は論理的な責務とする。初期実装では統合・ライフサイクル・イベント管理を同一プロセスに配置することも可能。
 
 ## 2. カメラとWorkerの配置
+
+### 初期対象カメラ DC-D4237RX-CON
+
+IDIS DC-D4237RXの公開仕様をベースに採用する。-CON固有の資料は未確認であり、ファームウェア差やRTSP設定を実機で確認する。
+
+| 項目 | 公開仕様（DC-D4237RX） | 採用方針 |
+|---|---|---|
+| 解像度・fps | 最大1920×1080 / 30fps (WDR) | Primaryを1080p/30fpsに設定 |
+| 映像コーデック | H.264、H.265、M-JPEG | RTSPの既定をH.264とする。取扱説明書ではH.265がRTSP/ONVIF非対応とされている |
+| 追加解像度 | 1280×720、640×360、352×240 | Secondaryは640×360を暫定採用、一覧用途。推論は小型生体の検知精度が不足する場合、Primaryからフレーム取得 |
+| 配信 | 4ストリーム、RTSP、ONVIF Profile S/T (現行製品仕様) | RTSP/TCPを既定とし、ONVIF連携は将来検討 |
+| 光学・撮影 | 2.8–12 mm 電動バリフォーカル、昼夜切替、IR、120dB WDR | ケージ全体を撮影。近距離のIR反射、樹脂・ガラス越しの白飛び、夜間の実効fpsを評価 |
+| 給電・設置 | IEEE 802.3af Class 3またはDC12V、屋内向け | PoE接続を想定し、PoEスイッチの給電容量を実機に合わせて確認 |
+
+参考資料: [日本語オペレーションマニュアル p.22](https://www32.jvckenwood.com/jvc/system/pro-dl/fls_dl/mn/DC-D4236x_OM_v1.3.pdf#page=22)、[IDIS製品仕様](https://idisglobal.com/index/product_view/3742?country=target&lang=EN)、[SELCO仕様書](https://selco.ne.jp/wordpress/wp-content/uploads/2024/04/DC-D4237RX-Spec-1.pdf)、[日本語設置マニュアル](https://www32.jvckenwood.com/jvc/system/pro-dl/fls_dl/mn/DC-D4236x_IM_v1.6.pdf#page=6)。
+
+#### RTSP接続と設定
+
+- [日本語オペレーションマニュアル p.14–15](https://www32.jvckenwood.com/jvc/system/pro-dl/fls_dl/mn/DC-D4236x_OM_v1.3.pdf#page=15) に従い、カメラ側でRTSPを有効化する。ポート554を暫定既定値とし、Primaryは /trackID=1、Secondaryは /trackID=2、Tertiaryは /trackID=3 を使用する。
+- URLの認証情報はSecretから実行時に補い、記録・ログではマスクする。カメラ用ネットワークのRTSPポートは録画Workerから到達可能とし、閲覧者はWebRTC/HLSを経由する。
+- 通常録画はPrimaryへの二つの独立したRTSPセッション。Secondaryは選択中の一系統から共有する。1台につき通常2〜3セッションを想定する。
+- シリーズの設置説明書には同時リモート監視10人の記載があるが、RTSPのセッション上限や同時設定時の性能は保証値として扱わず、二重録画とSecondaryを実機で試験する。
+- 常時録画のため動きに応じたフレーム間引き機能（MAT）は無効を基本とする。H.264のCBR/VBR、実際の平均/ピークビットレート、GOP、シャッター設定を計測し、容量と配信遅延を調整する。
+
+### Worker配置
 
 - 初期は1 Worker Podあたり最大10カメラを目安とし、上限は設定可能。10台のカメラを二重録画するには最低2 Worker Podが必要。
 - Controller がWorkerの割り当て枠、健康状態、ノードを考慮し、カメラごとの録画レプリカを異なるノードへ配置する。KubernetesのPod anti-affinityやtopology spreadも利用する。
@@ -71,7 +102,9 @@ metadata:
   name: gecko-cage
 spec:
   source:
-    url: rtsp://192.168.1.100:554/stream
+    url: rtsp://192.168.1.100:554/trackID=1
+    subStreamURL: rtsp://192.168.1.100:554/trackID=2
+    transport: tcp
     credentialsSecretRef:
       name: gecko-camera-credentials
   recording:
@@ -188,7 +221,30 @@ APIの論理仕様（パスは暫定）:
 
 すべての映像アクセスでカメラ単位に認可し、直接セグメントURLにも適用する。検索APIはページング、明示的なUTC時刻、エラー応答を備える。カメラの登録・変更はCRDを通じて実施する。
 
-## 9. 可用性と運用
+## 9. イベント駆動アーキテクチャ
+
+同期処理はUI/APIの問い合わせ、WebRTCシグナリング、映像取得・配信など応答や連続データ転送が必要な経路に用いる。録画統合、圧縮・期限削除、AI検知結果の反映、将来の通知はNATS JetStreamを利用した非同期処理とする。
+
+| Subject（暫定） | 発行元 | 消費側 |
+|---|---|---|
+| cctv.recording.segment.ready.v1 | rec Worker | 録画統合Worker |
+| cctv.recording.segment.committed.v1 | 統合Worker | 録画索引・保持計画 |
+| cctv.lifecycle.job.requested.v1 | 保持計画 | Lifecycle Worker |
+| cctv.lifecycle.job.completed.v1 | Lifecycle Worker | 録画索引 |
+| cctv.detection.event.updated.v1 | detector-server | イベント索引・将来のnotifier |
+
+メッセージはID、種別、スキーマバージョン、UTC時刻、カメラUID、対象ID、世代、および必要な参照情報を含める。動画・高頻度の画像フレームは専用の映像経路またはストレージを利用し、イベントには参照とメタデータを格納する。
+
+- JetStreamを利用し、処理ごとのdurable consumer、明示ACK、再試行・再配信で障害に対応する。受信側は同一イベントID・対象世代で冪等に永続状態を更新し、完了後ACKする。
+- DBトランザクションで業務状態とoutboxを更新し、別の発行処理でJetStreamの保存確認後に送信済みとする。録画ファイルは完了メタデータと永続一時キューを保持し、DB/NATS復旧後に発行・再照合する。
+- 順序に依存するカメラ単位のイベントには世代または連番を持たせ、欠落・逆順を検出し、再処理や状態再確認を行う。長時間失敗したイベントはエラー記録・手動再処理の対象にする。
+- ライフサイクルの期限到来はスケジューラーが対象を検索して依頼イベントを発行する。複数Workerはキューを共有して別々の仕事を処理する。
+- クラスター内にNATSをデプロイ可能とする。初期は検証用構成、運用時は永続PVと複数ノードに分散したJetStreamレプリカを検討する。Subject単位の権限、TLS、滞留量、再配信数、容量を監視する。
+- 制御系のカメラ調停はKubernetes API/Leaseを利用する。イベント基盤停止中も録画・ライブを継続させ、永続キューを復旧後に処理する。容量上限と復旧可能時間はストレージ計画に含める。
+
+参考: [NATS JetStream](https://docs.nats.io/concepts/jetstream)、[JetStream pull consumers](https://docs.nats.io/learn/jetstream/pull-consumers)。
+
+## 10. 可用性と運用
 
 | 障害 | 基本動作 |
 |---|---|
@@ -197,21 +253,22 @@ APIの論理仕様（パスは暫定）:
 | Controller停止 | Leaseで引き継ぎ、既存録画は継続 |
 | GPU/AI停止 | 録画・ライブ継続、推論観測不能を記録 |
 | DB停止 | 録画と耐久的な一時メタデータの保存を継続、復旧後に索引再構築 |
+| NATS停止 | 録画・ライブ継続、復旧後に永続一時キュー・outboxを再発行 |
 | PV/容量不足 | 接続可能な系統で録画継続、期限処理・容量制御・欠損記録 |
 | ライフサイクル途中停止 | ジョブを再取得して冪等に再実行 |
 
 制御系にはLease、ジョブにはDBの排他・処理世代を使用する。APIは複数レプリカへ負荷分散。Prometheusで接続カメラ数、録画欠損率、配信遅延、FFmpeg再起動回数、推論待ち・精度評価、PV利用率、ジョブ失敗を監視する。OpenTelemetryでAPI・ジョブの処理経路を追跡する。
 
-## 10. UI
+## 11. UI
 
 - ライブ一覧と個別視聴、接続・録画状態、映像品質。
 - 録画タイムライン、日時選択、欠損区間表示、HLS再生。
 - AIイベント一覧、サムネイル、タグ、時刻、領域、前後映像。
 - カメラ・領域・モデル情報の参照。設定変更はCRDを使用する。
 
-## 11. 実装計画
+## 12. 実装計画
 
-1. リポジトリ、Goプロジェクト、CRD、Controller、Workerの骨格。
+1. リポジトリ、Goプロジェクト、CRD、Controller、Worker、NATS JetStreamのイベント契約・障害復旧の骨格。
 2. RTSP/FFmpegによる単一カメラ録画、PV保存・索引・HLS再生。
 3. WebRTCライブ、カメラ単位の認可、Web UI。
 4. 複数カメラの割り当て、二重録画と欠損補完、障害試験。
