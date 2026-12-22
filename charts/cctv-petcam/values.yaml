@@ -33,3 +33,4 @@ backup:
   existingClaim: ""
   storageClassName: ""
   size: 20Gi
+  compaction: "off"

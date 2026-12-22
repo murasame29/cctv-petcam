@@ -25,7 +25,7 @@ jobs:
           cmp services/rec/config/cameras.yaml charts/cctv-petcam/crds/cameras.yaml
           helm lint charts/cctv-petcam
           helm template test charts/cctv-petcam --include-crds \
-            --set backup.enabled=true,api.enabled=true,api.cameraUID=test,api.relayURL=http://relay:8889 >/dev/null
+            --set backup.enabled=true,backup.compaction=preview,api.enabled=true,api.cameraUID=test,api.relayURL=http://relay:8889 >/dev/null
           helm package charts/cctv-petcam
   recording:
     runs-on: ubuntu-24.04
@@ -36,6 +36,9 @@ jobs:
         env:
           POSTGRES_PASSWORD: integration
         ports: ["15433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -h 127.0.0.1"
+          --health-interval 2s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS recording_segments (
  CHECK ((start_at IS NULL) = (end_at IS NULL)),
  CHECK (end_at > start_at)
 );
+ALTER TABLE recording_segments ADD COLUMN IF NOT EXISTS pruned_at timestamptz;
 CREATE INDEX IF NOT EXISTS recording_camera_time
  ON recording_segments (camera_uid, start_at);
 
@@ -35,7 +36,7 @@ CREATE OR REPLACE VIEW recording_gaps AS
      PARTITION BY camera_uid ORDER BY start_at, storage_key
      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
    ) AS covered_until
-   FROM recording_segments WHERE start_at IS NOT NULL
+   FROM recording_segments WHERE start_at IS NOT NULL AND pruned_at IS NULL
  ) AS coverage
  WHERE start_at > covered_until + interval '10 milliseconds';
 `

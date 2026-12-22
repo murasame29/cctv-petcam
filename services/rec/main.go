@@ -37,6 +37,12 @@ type controller struct {
 
 func main() {
 	if len(os.Args) > 1 {
+		if len(os.Args) == 2 && os.Args[1] == "compact" {
+			if err := runCompactor(ctrl.SetupSignalHandler()); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
 		if len(os.Args) == 2 && os.Args[1] == "local" {
 			if err := local(ctrl.SetupSignalHandler()); err != nil {
 				log.Fatal(err)
@@ -44,7 +50,7 @@ func main() {
 			return
 		}
 		if len(os.Args) != 2 || os.Args[1] != "index" {
-			log.Fatal("usage: rec [index|local]")
+			log.Fatal("usage: rec [index|local|compact]")
 		}
 		if err := indexRecordings(ctrl.SetupSignalHandler(), os.Getenv("DATABASE_URL"), os.Getenv("NATS_URL")); err != nil {
 			log.Fatal(err)

@@ -42,3 +42,11 @@ docker buildx build --platform linux/amd64 --load -t petcam-api:k8s -f Dockerfil
 CRDを更新し、Helmの backup.enabled=true で別ノードの予備Workerを起動する。主系と別のReadWriteMany対応PVCを用意する。backup.existingClaim で既存PVCを指定できる。次に対象Cameraの spec.recording.replicas を2に設定する。予備Workerは専用のLeaseで動き、対象カメラだけに追加のRTSP接続を行う。kubectl get cameras で両系の状態と更新日時を確認する。
 
 予備映像は session-b- で識別する。APIが予備PVCを読み取り専用でマウントし、主系で覆えない部分を含む録画を検索対象にする。両系の境界がずれた場合は再生区間に重複が生じうる。録画ファイルは両方のPVCに残るため、それぞれに全期間分の容量が必要。replicasを1に戻すと予備録画だけが停止する。予備PVCの閲覧にはbackup.enabledを維持する。
+
+## 予備録画の重複整理
+
+backup.compaction の既定は "off"。backup.enabled と index.enabled が有効な場合に "preview" で候補をログに出し、"apply" で対象の予備TSと送信マーカーを削除する。主系のマウントは常に読み取り専用。各モードは別のJetStreamコンシューマーで indexed イベントを処理する。初回起動時にはストリームの保持範囲内の過去イベントも対象になる。
+
+録画終了から約1時間待ち、主系の録画が同一カメラの対象時間全体を覆い、かつ予備の全映像パケットのSHA-256列が主系に連続して含まれる場合だけ重複と判定する。FFprobeエラーやサイズ不一致では処理を保留する。主系の欠損、時刻不明、映像不一致の区間は保持する。主系の後着で再判定するには対象の indexed イベントを再配信する必要がある。重複率はカメラの配信内容やセグメント境界に依存する。
+
+削除済みの行は pruned_at で識別し、欠損区間の計算から除外する。再生にはAPIが生成するプレイリストを使用する。FFmpegの作業用プレイリストには整理済みファイルの参照が残る。

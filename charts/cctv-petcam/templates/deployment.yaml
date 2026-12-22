@@ -1,6 +1,13 @@
 {{- $name := include "petcam.name" . -}}
 {{- $tag := default .Chart.AppVersion .Values.image.tag -}}
 {{- $rec := printf "%s/cctv-petcam-rec:%s" .Values.image.registry $tag }}
+{{- $compact := ne .Values.backup.compaction "off" }}
+{{- if and $compact (not (and .Values.backup.enabled .Values.index.enabled)) }}
+{{- fail "compaction needs backup.enabled and index.enabled" }}
+{{- end }}
+{{- if not (has .Values.backup.compaction (list "off" "preview" "apply")) }}
+{{- fail "invalid backup.compaction" }}
+{{- end }}
 {{- $primary := default $name .Values.storage.existingClaim }}
 {{- $secondary := default (printf "%s-b" $name) .Values.backup.existingClaim }}
 {{- if and .Values.backup.enabled (eq $primary $secondary) }}
@@ -101,12 +108,28 @@ spec:
             - {name: secondary, mountPath: /backup, readOnly: true}
           {{- end }}
         {{- end }}
+        {{- if and (not $backup) $compact }}
+        - name: compact
+          image: {{ $rec }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [compact]
+          securityContext: {{- include "petcam.security" . | nindent 12 }}
+          resources: {{- toYaml .Values.resources.index | nindent 12 }}
+          env:
+            {{- include "petcam.bus" . | nindent 12 }}
+            {{- include "petcam.database" . | nindent 12 }}
+            - name: COMPACTION_MODE
+              value: {{ .Values.backup.compaction | quote }}
+          volumeMounts:
+            - {name: recordings, mountPath: /recordings, readOnly: true}
+            - {name: secondary, mountPath: /backup, readOnly: {{ ne .Values.backup.compaction "apply" }}}
+        {{- end }}
       volumes:
-        {{- if and (not $backup) .Values.api.enabled .Values.backup.enabled }}
+        {{- if and (not $backup) (or .Values.api.enabled $compact) .Values.backup.enabled }}
         - name: secondary
           persistentVolumeClaim:
             claimName: {{ $secondary }}
-            readOnly: true
+            readOnly: {{ ne .Values.backup.compaction "apply" }}
         {{- end }}
         - name: recordings
           persistentVolumeClaim:
