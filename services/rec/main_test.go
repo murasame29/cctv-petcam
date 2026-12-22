@@ -5,11 +5,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +38,17 @@ func TestCameraRecording(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nc, err := nats.Connect("nats://127.0.0.1:14222")
+	// Isolate integration streams, including when a cluster is port-forwarded.
+	originalReady, originalIndexed, originalSubject, originalResult := readyStream, indexedStream, subject, indexedSubject
+	defer func() {
+		readyStream, indexedStream, subject, indexedSubject = originalReady, originalIndexed, originalSubject, originalResult
+	}()
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+	readyStream = "TEST_READY_" + suffix
+	indexedStream = "TEST_INDEXED_" + suffix
+	subject = "test." + suffix + "." + subject
+	indexedSubject = "test." + suffix + "." + indexedSubject
+	nc, err := connectBus("nats://127.0.0.1:14223")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +60,7 @@ func TestCameraRecording(t *testing.T) {
 	addr := os.Getenv("PETCAM_RTSP_URL")
 	sourceSpec := map[string]any{}
 	if addr == "" {
-		addr = "rtsp://127.0.0.1:18554/cage"
+		addr = "rtsp://127.0.0.1:18555/cage"
 		input := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "30", "-f", "rtsp", "-rtsp_transport", "tcp", addr)
 		input.Stderr = os.Stderr
 		if err := input.Start(); err != nil {
@@ -74,7 +86,19 @@ func TestCameraRecording(t *testing.T) {
 	if err := api.Create(ctx, cam); err != nil {
 		t.Fatal(err)
 	}
-	c := &controller{api, "default", t.TempDir(), make(map[string]*worker)}
+	c := &controller{Client: api, namespace: "default", root: t.TempDir(), workers: make(map[string]*worker)}
+	c.reserve = ^uint64(0)
+	if err = c.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = api.Get(ctx, client.ObjectKeyFromObject(cam), cam); err != nil {
+		t.Fatal(err)
+	}
+	phase, _, _ := unstructured.NestedString(cam.Object, "status", "phase")
+	if phase != "StorageUnavailable" || len(c.workers) != 0 {
+		t.Fatal("storage reserve ignored")
+	}
+	c.reserve = 1
 	defer func() {
 		for _, w := range c.workers {
 			w.stop()
@@ -108,14 +132,20 @@ func TestCameraRecording(t *testing.T) {
 		t.Fatalf("probe: %s", out)
 	}
 	t.Logf("HLS: %s", out)
+	for _, name := range []string{readyStream, indexedStream} {
+		if _, err := js.StreamInfo(name); !errors.Is(err, nats.ErrStreamNotFound) {
+			t.Fatal("requires empty test JetStream")
+		}
+	}
 	if err := flush(ctx, c.root, js); err == nil {
 		t.Fatal("expected missing stream")
 	}
-	_, err = js.AddStream(&nats.StreamConfig{Name: "PETCAM_TEST", Subjects: []string{subject}})
+	_, err = js.AddStream(&nats.StreamConfig{Name: readyStream, Subjects: []string{subject}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer js.DeleteStream("PETCAM_TEST")
+	defer js.DeleteStream(readyStream)
+	defer js.DeleteStream(indexedStream)
 	if err = api.Delete(ctx, cam); err != nil {
 		t.Fatal(err)
 	}
@@ -131,14 +161,14 @@ func TestCameraRecording(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	info, err := js.StreamInfo("PETCAM_TEST")
+	info, err := js.StreamInfo(readyStream)
 	if err != nil {
 		t.Fatal(err)
 	}
 	files, _ = filepath.Glob(filepath.Join(filepath.Dir(w.playlist), "*.ts"))
 	t.Logf("%d segments, %d events", len(files), info.State.Msgs)
 	for seq := info.State.FirstSeq; seq <= info.State.LastSeq; seq++ {
-		msg, err := js.GetMsg("PETCAM_TEST", seq)
+		msg, err := js.GetMsg(readyStream, seq)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -151,7 +181,12 @@ func TestCameraRecording(t *testing.T) {
 		}
 	}
 	if dsn := os.Getenv("PETCAM_TEST_DATABASE_URL"); dsn != "" {
-		verifyIndex(t, ctx, dsn, string(cam.GetUID()), len(files))
+		verifyIndex(t, ctx, dsn, string(cam.GetUID()), len(files), js)
+		indexed, err := js.StreamInfo(indexedStream)
+		if err != nil || indexed.State.Msgs != info.State.Msgs {
+			t.Fatalf("unexpected indexed event count: %v", err)
+		}
+		t.Logf("%d indexed events", indexed.State.Msgs)
 	}
 	if int(info.State.Msgs) != len(files) {
 		t.Fatalf("%d events for %d files", info.State.Msgs, len(files))
@@ -220,7 +255,7 @@ func TestTimeline(t *testing.T) {
 	}
 }
 
-func verifyIndex(t *testing.T, ctx context.Context, dsn, uid string, count int) {
+func verifyIndex(t *testing.T, ctx context.Context, dsn, uid string, count int, js nats.JetStreamContext) {
 	t.Helper()
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
@@ -229,7 +264,7 @@ func verifyIndex(t *testing.T, ctx context.Context, dsn, uid string, count int) 
 	defer db.Close()
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- indexRecordings(runCtx, dsn, "nats://127.0.0.1:14222") }()
+	go func() { done <- indexRecordings(runCtx, dsn, "nats://127.0.0.1:14223") }()
 	defer func() {
 		stop()
 		if err := <-done; err != nil {
@@ -240,11 +275,44 @@ func verifyIndex(t *testing.T, ctx context.Context, dsn, uid string, count int) 
 	for time.Now().Before(deadline) {
 		var rows int
 		err = db.QueryRowContext(ctx, `SELECT count(*) FROM recording_segments WHERE camera_uid=$1 AND start_at<$2 AND end_at>$3`, uid, time.Now().Add(time.Minute), time.Now().Add(-2*time.Minute)).Scan(&rows)
-		if err == nil && rows == count {
+		indexed, streamErr := js.StreamInfo(indexedStream)
+		if err == nil && rows == count && streamErr == nil && indexed.State.Msgs == uint64(count) {
 			t.Logf("time range returned %d segments", rows)
 			return
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for recording index")
+}
+
+func TestGapRecovery(t *testing.T) {
+	dsn := os.Getenv("PETCAM_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("requires isolated PostgreSQL")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal("invalid test database")
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(schemaSQL); err != nil {
+		t.Fatal(err)
+	}
+	uid := strconv.FormatInt(time.Now().UnixNano(), 10)
+	base := time.Now().UTC()
+	for i, step := range []struct{ start, end, gaps int }{{0, 10, 0}, {2, 4, 0}, {20, 30, 1}, {10, 20, 0}} {
+		_, err = tx.Exec("INSERT INTO recording_segments (storage_key,camera_uid,start_at,end_at,completed_at,size_bytes) VALUES ($1,$2,$3,$4,now(),1)", uid+"/"+strconv.Itoa(i), uid, base.Add(time.Duration(step.start)*time.Second), base.Add(time.Duration(step.end)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err = tx.QueryRow("SELECT count(*) FROM recording_gaps WHERE camera_uid=$1", uid).Scan(&count); err != nil || count != step.gaps {
+			t.Fatalf("step %d: gaps=%d err=%v", i, count, err)
+		}
+	}
 }

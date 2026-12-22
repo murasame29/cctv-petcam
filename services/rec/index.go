@@ -26,6 +26,18 @@ CREATE TABLE IF NOT EXISTS recording_segments (
 );
 CREATE INDEX IF NOT EXISTS recording_camera_time
  ON recording_segments (camera_uid, start_at);
+
+-- Recompute coverage on read so an out-of-order recovery closes its gap.
+CREATE OR REPLACE VIEW recording_gaps AS
+ SELECT camera_uid, covered_until AS start_at, start_at AS end_at
+ FROM (
+   SELECT camera_uid, start_at, max(end_at) OVER (
+     PARTITION BY camera_uid ORDER BY start_at, storage_key
+     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+   ) AS covered_until
+   FROM recording_segments WHERE start_at IS NOT NULL
+ ) AS coverage
+ WHERE start_at > covered_until + interval '10 milliseconds';
 `
 
 func indexRecordings(ctx context.Context, dsn, address string) error {
@@ -40,13 +52,16 @@ func indexRecordings(ctx context.Context, dsn, address string) error {
 	if _, err = db.ExecContext(ctx, schemaSQL); err != nil {
 		return errors.New("cannot initialize recording index")
 	}
-	nc, err := nats.Connect(address, nats.MaxReconnects(-1))
+	nc, err := connectBus(address)
 	if err != nil {
 		return errors.New("cannot connect to NATS")
 	}
 	defer nc.Close()
 	js, err := nc.JetStream()
 	if err != nil {
+		return err
+	}
+	if err := ensureStreams(js); err != nil {
 		return err
 	}
 	sub, err := js.PullSubscribe(subject, "rec-index-v1", nats.ManualAck(), nats.AckExplicit())
@@ -75,6 +90,13 @@ func indexRecordings(ctx context.Context, dsn, address string) error {
 		cancel()
 		if err != nil {
 			log.Print("index write failed, requesting redelivery")
+			if err := msg.NakWithDelay(5 * time.Second); err != nil {
+				return err
+			}
+			continue
+		}
+		// Replaying after a failed publish is safe: the storage key is unique.
+		if _, err = js.Publish(indexedSubject, msg.Data, nats.MsgId(event.ID)); err != nil {
 			if err := msg.NakWithDelay(5 * time.Second); err != nil {
 				return err
 			}

@@ -22,7 +22,8 @@ type segment struct {
 	End   time.Time `json:"end"`
 }
 
-var safeKey = regexp.MustCompile("^cage/session-[0-9]+/[0-9]+[.]ts$")
+var cameraUID = os.Getenv("CAMERA_UID")
+var safeKey *regexp.Regexp
 
 func recordings(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -32,7 +33,7 @@ func recordings(db *sql.DB) http.HandlerFunc {
 			http.Error(w, "invalid time range", 400)
 			return
 		}
-		rows, err := db.QueryContext(r.Context(), `SELECT storage_key,start_at,end_at FROM recording_segments WHERE camera_uid='cage' AND end_at>$1 AND start_at<$2 ORDER BY start_at,storage_key`, from, to)
+		rows, err := db.QueryContext(r.Context(), `SELECT storage_key,start_at,end_at FROM recording_segments WHERE camera_uid=$3 AND end_at>$1 AND start_at<$2 ORDER BY start_at,storage_key`, from, to, cameraUID)
 		if err != nil {
 			http.Error(w, "index unavailable", 503)
 			return
@@ -78,6 +79,13 @@ func recordings(db *sql.DB) http.HandlerFunc {
 }
 
 func main() {
+	if cameraUID == "" {
+		cameraUID = "cage"
+	}
+	if !regexp.MustCompile("^[a-zA-Z0-9-]+$").MatchString(cameraUID) {
+		log.Fatal("invalid CAMERA_UID")
+	}
+	safeKey = regexp.MustCompile("^" + regexp.QuoteMeta(cameraUID) + "/session-[0-9]+/[0-9]+[.]ts$")
 	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
 	if err != nil {
 		log.Fatal("invalid database configuration")
@@ -95,7 +103,14 @@ func main() {
 		w.Header().Set("Content-Type", "video/mp2t")
 		http.ServeFile(w, r, "/recordings/"+key)
 	})
-	relay, _ := url.Parse("http://relay:8889")
+	endpoint := os.Getenv("RELAY_URL")
+	if endpoint == "" {
+		endpoint = "http://relay:8889"
+	}
+	relay, err := url.Parse(endpoint)
+	if err != nil || relay.Host == "" || relay.Scheme != "http" {
+		log.Fatal("invalid RELAY_URL")
+	}
 	proxy := httputil.NewSingleHostReverseProxy(relay)
 	proxy.ModifyResponse = func(res *http.Response) error {
 		res.Header.Del("Access-Control-Allow-Origin")

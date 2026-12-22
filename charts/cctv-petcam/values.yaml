@@ -1,0 +1,29 @@
+image:
+  registry: ghcr.io/murasame29
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+nats:
+  url: nats://petcam-nats:4222
+  secretName: petcam-nats-client
+database:
+  secretName: petcam-db
+storage:
+  existingClaim: ""
+  storageClassName: ""
+  size: 20Gi
+  reserveMiB: 512
+cameraSecrets: []
+index:
+  enabled: true
+api:
+  enabled: false
+  cameraUID: ""
+  relayURL: ""
+resources:
+  recorder:
+    requests: {cpu: 100m, memory: 128Mi}
+  index:
+    requests: {cpu: 25m, memory: 64Mi}
+  api:
+    requests: {cpu: 25m, memory: 64Mi}

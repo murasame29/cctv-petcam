@@ -1,0 +1,118 @@
+name: Petcam build
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/rec/go.mod
+          cache-dependency-path: services/*/go.sum
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.18.4
+      - run: |
+          for service in rec api-server; do
+            (cd services/$service && go vet ./... && go test ./...)
+          done
+          cmp services/rec/config/cameras.yaml charts/cctv-petcam/crds/cameras.yaml
+          helm lint charts/cctv-petcam
+          helm template test charts/cctv-petcam --include-crds \
+            --set api.enabled=true,api.cameraUID=test,api.relayURL=http://relay:8889 >/dev/null
+          helm package charts/cctv-petcam
+  recording:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: integration
+        ports: ["15433:5432"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/rec/go.mod
+          cache-dependency-path: services/rec/go.sum
+      - name: Test synthetic RTSP, JetStream and PostgreSQL
+        working-directory: services/rec
+        env:
+          PETCAM_TEST_DATABASE_URL: postgres://postgres:integration@127.0.0.1:15433/postgres?sslmode=disable
+          PETCAM_INTEGRATION: '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20261123162629-03342ca942bc
+          KUBEBUILDER_ASSETS="$(setup-envtest use -p path 1.35.0)"
+          export KUBEBUILDER_ASSETS
+          docker run -d --rm -e MTX_RTSPTRANSPORTS=tcp -p 127.0.0.1:18555:8554 bluenviron/mediamtx:1.23.0
+          docker run -d --rm -p 127.0.0.1:14223:4222 nats:2-alpine -js
+          go test -count=1 -v ./...
+  images:
+    needs: [verify, recording]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - name: rec
+            context: services/rec
+            dockerfile: services/rec/Dockerfile
+          - name: api
+            context: .
+            dockerfile: Dockerfile.api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}-${{ matrix.name }}
+          tags: |
+            type=sha,format=long
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          push: ${{ github.event_name == 'push' }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+  chart:
+    needs: images
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.18.4
+      - name: Publish Helm chart
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          helm package charts/cctv-petcam --version "$version" --app-version "$version"
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push "cctv-petcam-$version.tgz" "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts"

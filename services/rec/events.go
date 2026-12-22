@@ -3,15 +3,21 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/nats-io/nats.go"
 )
 
-const subject = "cctv.recording.segment.ready.v1"
+var readyStream = "PETCAM"
+var indexedStream = "PETCAM_INDEXED"
+var indexedSubject = "cctv.recording.segment.indexed.v1"
+var subject = "cctv.recording.segment.ready.v1"
 
 type segmentEvent struct {
 	Start      *time.Time `json:"start_at,omitempty"`
@@ -21,6 +27,32 @@ type segmentEvent struct {
 	StorageKey string     `json:"storage_key"`
 	Completed  time.Time  `json:"completed_at"`
 	Size       int64      `json:"size"`
+}
+
+func connectBus(address string) (*nats.Conn, error) {
+	options := []nats.Option{nats.Timeout(3 * time.Second), nats.MaxReconnects(-1)}
+	if token := os.Getenv("NATS_TOKEN"); token != "" {
+		options = append(options, nats.Token(token))
+	}
+	return nats.Connect(address, options...)
+}
+
+// Both consumers and publishers may start first. Keep the existing local
+// PETCAM stream compatible and store index notifications separately.
+func ensureStreams(js nats.JetStreamContext) error {
+	for name, topic := range map[string]string{readyStream: subject, indexedStream: indexedSubject} {
+		info, err := js.StreamInfo(name)
+		if errors.Is(err, nats.ErrStreamNotFound) {
+			info, err = js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{topic}, Storage: nats.FileStorage, MaxAge: 7 * 24 * time.Hour})
+		}
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(info.Config.Subjects, topic) {
+			return fmt.Errorf("stream %s missing %s", name, topic)
+		}
+	}
+	return nil
 }
 
 func publish(ctx context.Context, root, address string) {
@@ -40,7 +72,7 @@ func publish(ctx context.Context, root, address string) {
 		}
 		if conn == nil || conn.IsClosed() {
 			var err error
-			conn, err = nats.Connect(address, nats.Timeout(2*time.Second))
+			conn, err = connectBus(address)
 			if err != nil {
 				log.Print("NATS unavailable, retaining pending segments")
 				continue
@@ -48,6 +80,10 @@ func publish(ctx context.Context, root, address string) {
 		}
 		js, err := conn.JetStream(nats.MaxWait(3 * time.Second))
 		if err != nil {
+			continue
+		}
+		if err = ensureStreams(js); err != nil {
+			log.Print("JetStream unavailable, retaining pending segments")
 			continue
 		}
 		if err = flush(ctx, root, js); err != nil {

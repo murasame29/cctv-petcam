@@ -4,17 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -29,6 +31,7 @@ type controller struct {
 	client.Client
 	namespace, root string
 	workers         map[string]*worker
+	reserve         uint64
 }
 
 func main() {
@@ -62,7 +65,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	c := &controller{api, namespace, root, make(map[string]*worker)}
+	reserve, err := strconv.ParseUint(os.Getenv("RESERVE_MIB"), 10, 40)
+	if err != nil && os.Getenv("RESERVE_MIB") != "" {
+		log.Fatal("invalid RESERVE_MIB")
+	}
+	c := &controller{Client: api, namespace: namespace, root: root, workers: make(map[string]*worker), reserve: reserve << 20}
 	if err = mgr.Add(manager.RunnableFunc(c.run)); err != nil {
 		log.Fatal(err)
 	}
@@ -98,7 +105,22 @@ func (c *controller) run(ctx context.Context) error {
 	}
 }
 
+func (c *controller) storageReady() bool {
+	if c.reserve == 0 {
+		return true
+	}
+	var stat syscall.Statfs_t
+	return syscall.Statfs(c.root, &stat) == nil && stat.Bavail*uint64(stat.Bsize) > c.reserve
+}
+
 func (c *controller) sync(ctx context.Context) error {
+	ready := c.storageReady()
+	if !ready {
+		for uid, w := range c.workers {
+			w.stop()
+			delete(c.workers, uid)
+		}
+	}
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(cameraKind.GroupVersion().WithKind("CameraList"))
 	if err := c.List(ctx, list, client.InNamespace(c.namespace)); err != nil {
@@ -123,7 +145,9 @@ func (c *controller) sync(ctx context.Context) error {
 		cam := &list.Items[i]
 		uid := string(cam.GetUID())
 		phase := "Disabled"
-		if active[uid] {
+		if active[uid] && !ready {
+			phase = "StorageUnavailable"
+		} else if active[uid] {
 			phase = c.reconcile(ctx, cam, uid)
 		}
 		status := map[string]any{"phase": phase, "observedGeneration": cam.GetGeneration()}

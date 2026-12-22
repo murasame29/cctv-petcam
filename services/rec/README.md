@@ -26,8 +26,8 @@ go test ./...
 go vet ./...
 go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.23
 export KUBEBUILDER_ASSETS="$(setup-envtest use -p path 1.35.x)"
-docker run -d --rm --name petcam-test-rtsp -e MTX_RTSPTRANSPORTS=tcp -p 127.0.0.1:18554:8554 bluenviron/mediamtx:1
-docker run -d --rm --name petcam-test-nats -p 127.0.0.1:14222:4222 nats:2-alpine -js
+docker run -d --rm --name petcam-test-rtsp -e MTX_RTSPTRANSPORTS=tcp -p 127.0.0.1:18555:8554 bluenviron/mediamtx:1
+docker run -d --rm --name petcam-test-nats -p 127.0.0.1:14223:4222 nats:2-alpine -js
 PETCAM_INTEGRATION=1 go test -count=1 -v ./...
 docker stop petcam-test-rtsp petcam-test-nats
 ```

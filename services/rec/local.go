@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
-
-	"github.com/nats-io/nats.go"
 )
 
 // The local profile uses one fixed camera and a private MediaMTX relay.
@@ -21,18 +19,6 @@ func local(ctx context.Context) error {
 		return errors.New("set RECORDING_LIMIT_MIB and absolute RECORDING_DIR")
 	}
 	address := os.Getenv("NATS_URL")
-	conn, err := nats.Connect(address)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	js, err := conn.JetStream()
-	if err != nil {
-		return err
-	}
-	if _, err = js.AddStream(&nats.StreamConfig{Name: "PETCAM", Subjects: []string{subject}, Storage: nats.FileStorage, MaxAge: 7 * 24 * time.Hour}); err != nil {
-		return err
-	}
 	go publish(ctx, root, address)
 	w := &worker{source: source{"rtsp://relay:8554/cage", "tcp"}, dir: filepath.Join(root, "cage")}
 	defer w.stop()
