@@ -30,21 +30,21 @@ const dayLength = 86400000;
 
 function clips(data: Segment[]) {
   const groups: Clip[] = [];
+  const tails = new Map<string, Clip>();
   for (const item of data) {
     const from = Date.parse(item.start),
       to = Date.parse(item.end);
     const session = item.key.split("/")[1];
-    const last = groups.at(-1);
-    if (
-      last &&
-      last.session === session &&
-      Math.abs(last.to - from) < 10 &&
-      from - last.from < 300000
-    )
+    const last = tails.get(session);
+    if (last && Math.abs(last.to - from) < 10 && from - last.from < 300000)
       last.to = to;
-    else groups.push({ from, to, session });
+    else {
+      const clip = { from, to, session };
+      groups.push(clip);
+      tails.set(session, clip);
+    }
   }
-  return groups.reverse();
+  return groups.sort((a, b) => b.to - a.to);
 }
 
 function App() {
@@ -102,7 +102,9 @@ function App() {
   }
   function seek() {
     const at = Date.parse(day + "T" + time + "+09:00");
-    const item = items.find((x) => x.from <= at && x.to > at);
+    const options = items.filter((x) => x.from <= at && x.to > at);
+    const item =
+      options.find((x) => !x.session.startsWith("session-b-")) ?? options[0];
     if (item) select(item, at);
     else setMessage("指定した時刻に録画がありません");
   }
@@ -184,7 +186,7 @@ function App() {
             <div className="track">
               {items.map((i) => (
                 <button
-                  key={i.from}
+                  key={i.session + i.from}
                   title={clock(i.from)}
                   aria-label={clock(i.from) + "から再生"}
                   onClick={() => select(i)}
@@ -270,8 +272,13 @@ function App() {
                   ? "この日の録画はありません"
                   : items.map((i) => (
                       <button
-                        className={playback?.from === i.from ? "selected" : ""}
-                        key={i.from}
+                        className={
+                          playback?.from === i.from &&
+                          playback.session === i.session
+                            ? "selected"
+                            : ""
+                        }
+                        key={i.session + i.from}
                         onClick={() => select(i)}
                       >
                         <Play size={14} />

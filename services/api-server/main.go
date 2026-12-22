@@ -33,7 +33,7 @@ func recordings(db *sql.DB) http.HandlerFunc {
 			http.Error(w, "invalid time range", 400)
 			return
 		}
-		rows, err := db.QueryContext(r.Context(), `SELECT storage_key,start_at,end_at FROM recording_segments WHERE camera_uid=$3 AND end_at>$1 AND start_at<$2 ORDER BY start_at,storage_key`, from, to, cameraUID)
+		rows, err := db.QueryContext(r.Context(), `SELECT storage_key,start_at,end_at,size_bytes FROM recording_segments WHERE camera_uid=$3 AND end_at>$1 AND start_at<$2 ORDER BY start_at,storage_key`, from, to, cameraUID)
 		if err != nil {
 			http.Error(w, "index unavailable", 503)
 			return
@@ -42,16 +42,23 @@ func recordings(db *sql.DB) http.HandlerFunc {
 		segments := []segment{}
 		for rows.Next() {
 			var s segment
-			if err = rows.Scan(&s.Key, &s.Start, &s.End); err != nil || !safeKey.MatchString(s.Key) {
+			var size int64
+			if err = rows.Scan(&s.Key, &s.Start, &s.End, &size); err != nil || !safeKey.MatchString(s.Key) {
 				http.Error(w, "invalid index", 500)
 				return
 			}
-			segments = append(segments, s)
+			if selected := r.URL.Query().Get("session"); selected != "" && selected != s.session() {
+				continue
+			}
+			if available(s, size) {
+				segments = append(segments, s)
+			}
 		}
 		if rows.Err() != nil {
 			http.Error(w, "incomplete index", 503)
 			return
 		}
+		segments = coverage(segments)
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.Path == "/api/recordings" {
 			w.Header().Set("Content-Type", "application/json")
@@ -69,7 +76,7 @@ func recordings(db *sql.DB) http.HandlerFunc {
 		}
 		fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n#EXT-X-PLAYLIST-TYPE:VOD\n", target)
 		for i, s := range segments {
-			if i > 0 && s.Start.Sub(segments[i-1].End).Abs() > 10*time.Millisecond {
+			if i > 0 && (s.session() != segments[i-1].session() || s.Start.Sub(segments[i-1].End).Abs() > 10*time.Millisecond) {
 				fmt.Fprintln(w, "#EXT-X-DISCONTINUITY")
 			}
 			fmt.Fprintf(w, "#EXT-X-PROGRAM-DATE-TIME:%s\n#EXTINF:%.6f,\n/media/%s\n", s.Start.UTC().Format(time.RFC3339Nano), s.End.Sub(s.Start).Seconds(), s.Key)
@@ -85,7 +92,7 @@ func main() {
 	if !regexp.MustCompile("^[a-zA-Z0-9-]+$").MatchString(cameraUID) {
 		log.Fatal("invalid CAMERA_UID")
 	}
-	safeKey = regexp.MustCompile("^" + regexp.QuoteMeta(cameraUID) + "/session-[0-9]+/[0-9]+[.]ts$")
+	safeKey = regexp.MustCompile("^" + regexp.QuoteMeta(cameraUID) + "/session-(b-)?[0-9]+/[0-9]+[.]ts$")
 	db, err := sql.Open("pgx", os.Getenv("DATABASE_URL"))
 	if err != nil {
 		log.Fatal("invalid database configuration")
@@ -101,7 +108,7 @@ func main() {
 			return
 		}
 		w.Header().Set("Content-Type", "video/mp2t")
-		http.ServeFile(w, r, "/recordings/"+key)
+		http.ServeFile(w, r, mediaPath(key))
 	})
 	endpoint := os.Getenv("RELAY_URL")
 	if endpoint == "" {
