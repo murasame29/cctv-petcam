@@ -1,0 +1,10 @@
+apiVersion: v2
+name: cctv-petcam
+description: Camera controller, RTSP recorder and JetStream recording index
+type: application
+version: 0.1.0
+appVersion: 0.1.0
+home: https://github.com/murasame29/cctv-petcam
+sources: [https://github.com/murasame29/cctv-petcam]
+annotations:
+  artifacthub.io/license: Apache-2.0

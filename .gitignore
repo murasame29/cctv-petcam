@@ -1,0 +1,4 @@
+/.env
+/local/mediamtx.yml
+/services/web/node_modules/
+/services/web/dist/

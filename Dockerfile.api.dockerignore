@@ -1,0 +1,11 @@
+**
+!services/
+!services/api-server/
+!services/api-server/*.go
+!services/api-server/go.*
+!services/web/
+!services/web/*.json
+!services/web/*.ts
+!services/web/*.tsx
+!services/web/*.css
+!services/web/index.html

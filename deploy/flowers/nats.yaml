@@ -1,0 +1,38 @@
+config:
+  jetstream:
+    enabled: true
+    fileStore:
+      pvc:
+        size: 2Gi
+        storageClassName: longhorn-ssd
+  merge:
+    authorization:
+      token: << $PETCAM_TOKEN >>
+container:
+  merge:
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities: {drop: ["ALL"]}
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {memory: 512Mi}
+  env:
+    PETCAM_TOKEN:
+      valueFrom:
+        secretKeyRef:
+          name: petcam-nats-client
+          key: token
+natsBox:
+  enabled: false
+reloader:
+  enabled: false
+podTemplate:
+  merge:
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}

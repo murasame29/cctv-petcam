@@ -1,0 +1,95 @@
+{{- $name := include "petcam.name" . -}}
+{{- $tag := default .Chart.AppVersion .Values.image.tag -}}
+{{- $rec := printf "%s/cctv-petcam-rec:%s" .Values.image.registry $tag }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{- include "petcam.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{- include "petcam.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "petcam.labels" . | nindent 8 }}
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        kubernetes.io/os: linux
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: recorder
+          image: {{ $rec }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- include "petcam.security" . | nindent 12 }}
+          resources: {{- toYaml .Values.resources.recorder | nindent 12 }}
+          env:
+            {{- include "petcam.bus" . | nindent 12 }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+            - name: RESERVE_MIB
+              value: {{ .Values.storage.reserveMiB | quote }}
+            - name: RECORDING_DIR
+              value: /recordings
+          volumeMounts:
+            - {name: recordings, mountPath: /recordings}
+            - {name: kube-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+        {{- if .Values.index.enabled }}
+        - name: index
+          image: {{ $rec }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [index]
+          securityContext: {{- include "petcam.security" . | nindent 12 }}
+          resources: {{- toYaml .Values.resources.index | nindent 12 }}
+          env:
+            {{- include "petcam.bus" . | nindent 12 }}
+            {{- include "petcam.database" . | nindent 12 }}
+        {{- end }}
+        {{- if .Values.api.enabled }}
+        - name: api
+          image: {{ .Values.image.registry }}/cctv-petcam-api:{{ $tag }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- include "petcam.security" . | nindent 12 }}
+          resources: {{- toYaml .Values.resources.api | nindent 12 }}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            tcpSocket: {port: http}
+          env:
+            {{- include "petcam.database" . | nindent 12 }}
+            - name: CAMERA_UID
+              value: {{ required "api.cameraUID required" .Values.api.cameraUID | quote }}
+            - name: RELAY_URL
+              value: {{ required "api.relayURL required" .Values.api.relayURL | quote }}
+          volumeMounts:
+            - {name: recordings, mountPath: /recordings, readOnly: true}
+        {{- end }}
+      volumes:
+        - name: recordings
+          persistentVolumeClaim:
+            claimName: {{ default $name .Values.storage.existingClaim }}
+        - name: kube-api
+          projected:
+            sources:
+              - serviceAccountToken: {path: token}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - {key: ca.crt, path: ca.crt}
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef: {fieldPath: metadata.namespace}

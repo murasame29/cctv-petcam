@@ -1,0 +1,66 @@
+name: petcam-local
+x-rec: &rec
+  image: petcam-rec:mvp
+  restart: on-failure
+services:
+  relay:
+    image: bluenviron/mediamtx:1.23.0
+    volumes:
+      - ./local/mediamtx.yml:/mediamtx.yml:ro
+    ports:
+      - 127.0.0.1:18189:18189/tcp
+    logging:
+      driver: none
+  nats:
+    image: nats:2-alpine
+    command: ["-js", "-sd", "/data"]
+    volumes: [events:/data]
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${PETCAM_DB_PASSWORD:?run local/setup.py first}
+    volumes: [database:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 20
+  volume-init:
+    image: petcam-rec:mvp
+    user: "0"
+    entrypoint: ["chown","10001:10001","/recordings"]
+    volumes: [recordings:/recordings]
+  recorder:
+    build: services/rec
+    <<: *rec
+    command: ["local"]
+    depends_on:
+      volume-init: {condition: service_completed_successfully}
+      nats: {condition: service_started}
+      relay: {condition: service_started}
+    environment:
+      RECORDING_LIMIT_MIB: ${RECORDING_LIMIT_MIB:-4096}
+      RECORDING_DIR: /recordings
+      NATS_URL: nats://nats:4222
+    volumes: [recordings:/recordings]
+  index:
+    <<: *rec
+    command: ["index"]
+    depends_on:
+      recorder: {condition: service_started}
+      db: {condition: service_healthy}
+    environment:
+      DATABASE_URL: &dsn postgres://postgres:${PETCAM_DB_PASSWORD}@db/postgres?sslmode=disable
+      NATS_URL: nats://nats:4222
+  api:
+    build: services/api-server
+    depends_on: [index]
+    environment:
+      DATABASE_URL: *dsn
+    ports: ["127.0.0.1:18080:8080"]
+    volumes:
+      - recordings:/recordings:ro
+      - ./services/web/dist:/web:ro
+volumes:
+  recordings:
+  database:
+  events:

@@ -1,0 +1,10 @@
+{{- if .Values.api.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "petcam.name" . }}
+spec:
+  selector: {{- include "petcam.labels" . | nindent 4 }}
+  ports:
+    - {port: 8080, targetPort: http, name: http}
+{{- end }}
