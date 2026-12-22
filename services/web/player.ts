@@ -1,7 +1,12 @@
 import Hls from "hls.js";
 import { useEffect, useRef, useState } from "react";
 
-export type Playback = { from: number; to: number; offset: number };
+export type Playback = {
+  session: string;
+  from: number;
+  to: number;
+  offset: number;
+};
 export function usePlayer(playback: Playback | null) {
   const video = useRef<HTMLVideoElement>(null);
   const [status, setStatus] = useState("");
@@ -49,7 +54,9 @@ export function usePlayer(playback: Playback | null) {
     }
     if (!playback) live().catch(fail);
     else {
-      const url = "/api/play.m3u8?" + range(playback.from, playback.to);
+      const params = range(playback.from, playback.to);
+      params.set("session", playback.session);
+      const url = "/api/play.m3u8?" + params;
       if (Hls.isSupported()) {
         hls = new Hls({ startPosition: playback.offset });
         hls.on(Hls.Events.ERROR, (_, e) => {
