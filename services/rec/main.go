@@ -32,6 +32,15 @@ type controller struct {
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 || os.Args[1] != "index" {
+			log.Fatal("usage: rec [index]")
+		}
+		if err := indexRecordings(ctrl.SetupSignalHandler(), os.Getenv("DATABASE_URL"), os.Getenv("NATS_URL")); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	ctrl.SetLogger(zap.New())
 	namespace := os.Getenv("POD_NAMESPACE")
 	root := os.Getenv("RECORDING_DIR")

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -149,6 +150,9 @@ func TestCameraRecording(t *testing.T) {
 			t.Fatal("missing segment metadata")
 		}
 	}
+	if dsn := os.Getenv("PETCAM_TEST_DATABASE_URL"); dsn != "" {
+		verifyIndex(t, ctx, dsn, string(cam.GetUID()), len(files))
+	}
 	if int(info.State.Msgs) != len(files) {
 		t.Fatalf("%d events for %d files", info.State.Msgs, len(files))
 	}
@@ -214,4 +218,33 @@ func TestTimeline(t *testing.T) {
 	if len(timeline) != 2 || timeline["000.ts"].End.Format(time.RFC3339Nano) != "2026-12-22T20:57:21.31Z" || timeline["002.ts"].End.Nanosecond() != 250000000 {
 		t.Fatal(timeline)
 	}
+}
+
+func verifyIndex(t *testing.T, ctx context.Context, dsn, uid string, count int) {
+	t.Helper()
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal("database connection failed")
+	}
+	defer db.Close()
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- indexRecordings(runCtx, dsn, "nats://127.0.0.1:14222") }()
+	defer func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var rows int
+		err = db.QueryRowContext(ctx, `SELECT count(*) FROM recording_segments WHERE camera_uid=$1 AND start_at<$2 AND end_at>$3`, uid, time.Now().Add(time.Minute), time.Now().Add(-2*time.Minute)).Scan(&rows)
+		if err == nil && rows == count {
+			t.Logf("time range returned %d segments", rows)
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for recording index")
 }

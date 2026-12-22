@@ -43,3 +43,20 @@ docker stop petcam-test-rtsp petcam-test-nats
 ### 録画区間の時刻
 
 イベントの start_at と end_at は、HLSの PROGRAM-DATE-TIME と EXTINF から得たUTCの半開区間 [start_at, end_at) を表す。基準は録画ホストの時計で、completed_at はファイルの最終更新時刻。プレイリスト更新待ちのため、対応する区間が見つからない場合は最大15秒を目安に発行を保留する。異常終了などで時刻が取得できない場合は区間を省略して発行し、後続での照合対象とする。
+
+## PostgreSQL録画索引
+
+録画プロセスと別に、同じバイナリを rec index で起動する。DATABASE_URL にPostgreSQL接続先、NATS_URL に録画イベントの保存先を指定する。起動時に recording_segments テーブルとカメラ別時刻索引を作成するため、初回は対象スキーマへの作成権限が必要。JetStream側は録画プロセスと同一ストリームを使用する。
+
+rec-index-v1 は録画イベントを受け取り、storage_key を一意キーにして書き込み、成功後にACKする。DB書き込みに失敗した場合は再配信を要求する。区間不明のファイルは時刻をNULLで記録する。現在の索引は統合前の一時録画を対象とする。
+
+カメラUID、検索開始、検索終了を順に指定し、検索区間と重なる録画を取得する。
+
+```sql
+SELECT storage_key, start_at, end_at
+FROM recording_segments
+WHERE camera_uid = $1 AND end_at > $2 AND start_at < $3
+ORDER BY start_at, storage_key;
+```
+
+統合テストでは PETCAM_TEST_DATABASE_URL にローカルのテスト専用PostgreSQLを指定すると、JetStreamからの索引作成と日時検索も検証する。
