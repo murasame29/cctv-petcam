@@ -6,39 +6,7 @@
 
 ## 1. アーキテクチャ
 
-```mermaid
-flowchart LR
-  C[Camera CRD / Policy CRD] --> O[Camera Controller]
-  L[Kubernetes Lease] <--> O
-  O --> A[Recording Worker A]
-  O --> B[Recording Worker B]
-  CAM[IPカメラ / RTSP] --> A
-  CAM --> B
-  A --> P1[一時録画 PV A]
-  B --> P2[一時録画 PV B]
-  P1 --> M[録画統合]
-  P2 --> M
-  M --> S[確定録画 PV]
-  M --> DB[(PostgreSQL)]
-  A --> MEDIA[WebRTC 配信]
-  B -. フェイルオーバー .-> MEDIA
-  A --> AI[AI推論 Worker]
-  B -. フェイルオーバー .-> AI
-  AI --> BUS[NATS JetStream]
-  A -. セグメント確定 .-> BUS
-  B -. セグメント確定 .-> BUS
-  BUS --> M
-  BUS --> LC
-  BUS --> E[イベント管理]
-  E --> DB
-  S --> LC[ライフサイクル Worker]
-  LC --> S
-  LC --> DB
-  S --> API[Backend API / HLS]
-  DB --> API
-  MEDIA --> UI[Web UI]
-  API --> UI
-```
+![システムアーキテクチャ — カメラ制御・録画と再生・ライブとAI検知](images/architecture.svg)
 
 | コンポーネント | 責務・技術候補 |
 |---|---|
